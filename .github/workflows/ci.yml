@@ -152,12 +152,38 @@ jobs:
           git diff "$PR_BASE_SHA"...HEAD > security-changes.diff
           git diff "$PR_BASE_SHA"...HEAD -- Cargo.toml > security-dependencies.diff
 
-      - name: Install cargo-audit
-        run: cargo install cargo-audit
+      - name: Install cargo-audit (prebuilt SHA-256 verified)
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz"
+          sha256="4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
+          dl_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cargo-audit-dl.XXXXXX")"
+          bin_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cargo-audit-bin.XXXXXX")"
+          cleanup() {
+            local rc=$?
+            rm -rf -- "$dl_dir"
+            if [ "$rc" -ne 0 ]; then
+              rm -rf -- "$bin_dir"
+            fi
+          }
+          trap cleanup EXIT
+          archive="${dl_dir}/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz"
+          executable="${bin_dir}/cargo-audit"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 -o "$archive" "$url"
+          printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --strict
+          tar -xOzf "$archive" "cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit" > "$executable"
+          chmod 700 "$executable"
+          test "$("$executable" --version)" = "cargo-audit 0.23.0"
+          printf 'CARGO_AUDIT_BIN_DIR=%s\n' "$bin_dir" >> "$GITHUB_ENV"
+          printf '%s\n' "$bin_dir" >> "$GITHUB_PATH"
 
       - name: Cargo Audit (CVE check)
         shell: pwsh
         run: |
+          & ./scripts/test-prebuilt-cargo-audit.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Prebuilt cargo-audit CI contract failed' }
           & ./scripts/check-security-audit.ps1 -SelfTest
           if ($LASTEXITCODE -ne 0) { throw 'Dependency audit gate controls failed' }
           & ./scripts/check-security-audit.ps1
@@ -251,6 +277,32 @@ jobs:
           echo "**For high-risk PRs (critical files modified):**" >> $GITHUB_STEP_SUMMARY
           echo "- Require approval from 2 maintainers" >> $GITHUB_STEP_SUMMARY
           echo "- Test in isolated environment before merge" >> $GITHUB_STEP_SUMMARY
+
+      - name: Cleanup cargo-audit binary directory
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir="${CARGO_AUDIT_BIN_DIR:-}"
+          expected_prefix="${RUNNER_TEMP:-/tmp}/cargo-audit-bin."
+          if [ -n "$bin_dir" ]; then
+            case "$bin_dir" in
+              "${expected_prefix}"*)
+                suffix="${bin_dir#"${expected_prefix}"}"
+                case "$suffix" in
+                  "" | */* | *..*)
+                    echo "::error::Refusing to remove unexpected CARGO_AUDIT_BIN_DIR: $bin_dir"
+                    exit 1
+                    ;;
+                esac
+                rm -rf -- "$bin_dir"
+                ;;
+              *)
+                echo "::error::Refusing to remove CARGO_AUDIT_BIN_DIR outside expected prefix: $bin_dir"
+                exit 1
+                ;;
+            esac
+          fi
 
   semgrep:
     name: semgrep security scan
