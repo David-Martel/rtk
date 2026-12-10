@@ -21,7 +21,7 @@ $ExpectedBinPrefix = '${RUNNER_TEMP:-/tmp}/cargo-audit-bin.'
 
 function Test-SelectedAuditExecutable {
     # Protects: the audit gate runs the exact selected executable even when Cargo can resolve a second tool.
-    # Detects: PATH-only selection, a fallback through Cargo, or lost audit arguments.
+    # Detects: PATH-only selection, a fallback through Cargo, lost audit arguments, or leaked fixture settings.
     # Needs: Linux, Cargo, PowerShell, and an isolated no-dependency fixture with fake auditors.
     # Breadcrumb: scripts/check-security-audit.ps1
     if (-not $IsLinux) { throw 'The duplicate-tool runtime control requires Linux' }
@@ -83,11 +83,23 @@ printf '%s\n' '{"vulnerabilities":{"found":false,"count":0,"list":[]}}'
         if ($auditExit -ne 0 -or ($report | ConvertFrom-Json).status -cne 'PASS' -or $called -cne 'approved') {
             throw "The audit gate did not run only the selected executable (recorded '$called', exit $auditExit)"
         }
-        Write-Host '[ok] runtime: Cargo found the duplicate and the audit gate ran only the selected executable'
     } finally {
-        foreach ($name in $settings) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
+        foreach ($name in $settings) {
+            if ($null -eq $previous[$name]) {
+                # Cargo distinguishes an absent option from an empty setting.
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name])
+            }
+        }
         [IO.Directory]::Delete($root, $true)
     }
+    foreach ($name in $settings) {
+        if ([Environment]::GetEnvironmentVariable($name) -cne $previous[$name]) {
+            throw "The duplicate-tool fixture did not restore $name after the test"
+        }
+    }
+    Write-Output '[ok] runtime: Cargo found the duplicate and the audit gate ran only the selected executable'
 }
 
 function Get-SecurityJobInfo {
