@@ -1,5 +1,8 @@
 #requires -Version 7.0
-param([switch] $SelfTest)
+param(
+    [switch] $SelfTest,
+    [string] $CargoAuditExecutable
+)
 
 # Protects: TLS distrust fixes and every other cargo-audit vulnerability gate.
 # Detects: stale roots, changed shim code, unresolved/foreign parents and new CVEs.
@@ -70,8 +73,8 @@ function Assert-SecurityAudit {
 }
 
 function Invoke-CargoJson {
-    param([string] $Cargo, [string[]] $Arguments, [string] $Root)
-    $info = [Diagnostics.ProcessStartInfo]::new($Cargo)
+    param([string] $Executable, [string[]] $Arguments, [string] $Root)
+    $info = [Diagnostics.ProcessStartInfo]::new($Executable)
     $info.UseShellExecute = $false; $info.CreateNoWindow = $true
     $info.WorkingDirectory = $Root
     $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
@@ -185,9 +188,20 @@ pub use parent::TLS_SERVER_ROOTS;
 
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $cargo = (Get-Command cargo -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$auditor = $cargo
+if ($PSBoundParameters.ContainsKey('CargoAuditExecutable')) {
+    if ([string]::IsNullOrWhiteSpace($CargoAuditExecutable) -or -not [IO.Path]::IsPathFullyQualified($CargoAuditExecutable)) {
+        throw 'The selected cargo-audit executable must have an absolute path'
+    }
+    $binary = Get-Item -LiteralPath $CargoAuditExecutable -Force
+    if ($binary.PSIsContainer -or ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The selected cargo-audit executable must be a regular file'
+    }
+    $auditor = $binary.FullName
+}
 $lock = Join-Path $repo 'Cargo.lock'
 $lockHash = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
-$audit = Invoke-CargoJson $cargo @('audit', '--json', '--file', $lock) $repo
+$audit = Invoke-CargoJson $auditor @('audit', '--json', '--file', $lock) $repo
 if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash -cne $lockHash) { throw 'Cargo.lock changed during audit' }
 $metadata = Invoke-CargoJson $cargo @('metadata', '--locked', '--format-version', '1', '--all-features') $repo
 if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash -cne $lockHash) { throw 'Cargo.lock changed between audit and dependency proof' }

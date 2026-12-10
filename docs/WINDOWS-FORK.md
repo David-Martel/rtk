@@ -95,6 +95,12 @@ advisory fails. Cargo.lock must retain the same hash through audit and metadata.
 This is a conditional source proof, with no global advisory ignore. See the
 [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0381.html).
 
+The security job passes the verified prebuilt executable's absolute path to the
+audit script. Cargo can prefer a tool under its own home even when the runner's
+`PATH` starts with a different executable. The Linux workflow contract tests
+that duplicate-tool case with inert auditors. Local calls without a path
+continue to use `cargo audit`, and locked metadata still comes from Cargo.
+
 Recorded source review (2026-10-20): the independent shared-hooks Codex lane
 reviewed the XML event migration and isolated reminder-fixture changes; root
 reviewed the new audit gate and replayed all 15 controls and actual audit/metadata.

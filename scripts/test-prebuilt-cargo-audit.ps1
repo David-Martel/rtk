@@ -1,13 +1,15 @@
 #requires -Version 7.0
 param(
-    [string] $WorkflowPath = ''
+    [string] $WorkflowPath = '',
+    [switch] $TestRuntime
 )
 
 # Protects: Supply-chain integrity and runner hygiene of cargo-audit in CI.
 # Detects: unpinned cargo install cargo-audit, missing/wrong SHA-256, curl|sh,
 # non-strict checksum verification, extract-before-verify, missing version pin,
 # non-RUNNER_TEMP installation paths, missing archive trap cleanup, and missing
-# or unguarded if: always() binary-directory cleanup.
+# or unguarded if: always() binary-directory cleanup. -TestRuntime also checks
+# direct dispatch when Cargo can find another auditor.
 # Breadcrumbs: .github/workflows/ci.yml Security Scan; scripts/check-security-audit.ps1
 $ErrorActionPreference = 'Stop'
 
@@ -16,6 +18,77 @@ $ExpectedSha256 = '4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7
 $ExpectedArchiveMember = 'cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit'
 $ExpectedVersionString = 'cargo-audit 0.23.0'
 $ExpectedBinPrefix = '${RUNNER_TEMP:-/tmp}/cargo-audit-bin.'
+
+function Test-SelectedAuditExecutable {
+    # Protects: the audit gate runs the exact selected executable even when Cargo can resolve a second tool.
+    # Detects: PATH-only selection, a fallback through Cargo, or lost audit arguments.
+    # Needs: Linux, Cargo, PowerShell, and an isolated no-dependency fixture with fake auditors.
+    # Breadcrumb: scripts/check-security-audit.ps1
+    if (-not $IsLinux) { throw 'The duplicate-tool runtime control requires Linux' }
+    $root = [IO.Directory]::CreateTempSubdirectory('rtk-cargo-audit-proof-').FullName
+    $settings = @('CARGO_HOME', 'CARGO_NET_OFFLINE', 'PATH', 'RTK_AUDIT_FIXTURE_LOG', 'RTK_AUDIT_FIXTURE_LOCK')
+    $previous = @{}
+    foreach ($name in $settings) { $previous[$name] = [Environment]::GetEnvironmentVariable($name) }
+    try {
+        $project = Join-Path $root 'project with spaces'
+        $scripts = Join-Path $project 'scripts'
+        $src = Join-Path $project 'src'
+        $approvedDir = Join-Path $root 'approved'
+        $cargoHome = Join-Path $root 'cargo-home'
+        $shadowDir = Join-Path $cargoHome 'bin'
+        foreach ($path in @($scripts, $src, $approvedDir, $shadowDir)) {
+            [void] [IO.Directory]::CreateDirectory($path)
+        }
+        $manifest = Join-Path $project 'Cargo.toml'
+        [IO.File]::WriteAllText($manifest, "[package]`nname = 'audit-proof'`nversion = '0.1.0'`nedition = '2021'`n")
+        [IO.File]::WriteAllText((Join-Path $src 'lib.rs'), '')
+        $checker = Join-Path $scripts 'check-security-audit.ps1'
+        [IO.File]::Copy((Join-Path $PSScriptRoot 'check-security-audit.ps1'), $checker)
+        $mode = [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute
+        $stub = @'
+#!/bin/sh
+set -eu
+[ "$#" = 4 ] && [ "$1" = audit ] && [ "$2" = --json ] && [ "$3" = --file ] && [ "$4" = "$RTK_AUDIT_FIXTURE_LOCK" ] || exit 87
+printf '%s\n' '@tool@' >> "$RTK_AUDIT_FIXTURE_LOG"
+printf '%s\n' '{"vulnerabilities":{"found":false,"count":0,"list":[]}}'
+'@
+        foreach ($tool in @{ approved = $approvedDir; shadow = $shadowDir }.GetEnumerator()) {
+            $file = Join-Path $tool.Value 'cargo-audit'
+            [IO.File]::WriteAllText($file, $stub.Replace('@tool@', $tool.Key).Replace("`r`n", "`n") + "`n")
+            [IO.File]::SetUnixFileMode($file, $mode)
+        }
+        $approved = Join-Path $approvedDir 'cargo-audit'
+        $env:CARGO_HOME = $cargoHome
+        $env:CARGO_NET_OFFLINE = 'true'
+        $env:PATH = "$approvedDir$([IO.Path]::PathSeparator)$($previous['PATH'])"
+        $env:RTK_AUDIT_FIXTURE_LOG = Join-Path $root 'called.txt'
+        $env:RTK_AUDIT_FIXTURE_LOCK = Join-Path $project 'Cargo.lock'
+        $cargo = (Get-Command cargo -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        & $cargo generate-lockfile --offline --manifest-path $manifest
+        if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the inert Cargo lockfile' }
+        if ((Get-Command cargo-audit -CommandType Application | Select-Object -First 1).Source -cne $approved) {
+            throw 'The selected auditor is missing from the front of PATH in the fixture'
+        }
+
+        $pwsh = [Environment]::ProcessPath
+        $fallbackReport = & $pwsh -NoProfile -File $checker
+        if ($LASTEXITCODE -ne 0 -or ($fallbackReport | ConvertFrom-Json).status -cne 'PASS' -or
+            [IO.File]::ReadAllText($env:RTK_AUDIT_FIXTURE_LOG).Trim() -cne 'shadow') {
+            throw 'Local fallback positive control did not reproduce Cargo selecting the second auditor'
+        }
+        [IO.File]::WriteAllText($env:RTK_AUDIT_FIXTURE_LOG, '')
+        $report = & $pwsh -NoProfile -File $checker -CargoAuditExecutable $approved
+        $auditExit = $LASTEXITCODE
+        $called = [IO.File]::ReadAllText($env:RTK_AUDIT_FIXTURE_LOG).Trim()
+        if ($auditExit -ne 0 -or ($report | ConvertFrom-Json).status -cne 'PASS' -or $called -cne 'approved') {
+            throw "The audit gate did not run only the selected executable (recorded '$called', exit $auditExit)"
+        }
+        Write-Host '[ok] runtime: Cargo found the duplicate and the audit gate ran only the selected executable'
+    } finally {
+        foreach ($name in $settings) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
+        [IO.Directory]::Delete($root, $true)
+    }
+}
 
 function Get-SecurityJobInfo {
     param([string] $WorkflowText)
@@ -259,11 +332,9 @@ function Assert-PrebuiltCargoAuditContract {
     if (-not $run.Contains("test `"`$(`"`$executable`" --version)`" = `"$ExpectedVersionString`"")) {
         throw 'Install step must assert exact cargo-audit 0.23.0 --version output'
     }
-    if ($run -notmatch 'CARGO_AUDIT_BIN_DIR=%s\\n.*\$\s*GITHUB_ENV|CARGO_AUDIT_BIN_DIR=%s\\n.*"\$GITHUB_ENV"') {
-        throw 'Install step must export CARGO_AUDIT_BIN_DIR to $GITHUB_ENV'
-    }
-    if ($run -notmatch '>>\s*"\$GITHUB_PATH"') {
-        throw 'Install step must append the job-scoped bin directory to $GITHUB_PATH'
+    $export = 'printf ''CARGO_AUDIT_BIN_DIR=%s\nCARGO_AUDIT_EXECUTABLE=%s\n'' "$bin_dir" "$executable" >> "$GITHUB_ENV"'
+    if (-not $run.Contains($export) -or $run.Contains('$GITHUB_PATH')) {
+        throw 'Install step must export the verified executable to $GITHUB_ENV for direct execution'
     }
 
     $curlPos = $run.IndexOf('curl ')
@@ -271,16 +342,18 @@ function Assert-PrebuiltCargoAuditContract {
     $tarPos = $run.IndexOf('tar -xOzf')
     $chmodPos = $run.IndexOf('chmod 700')
     $verPos = $run.IndexOf('--version')
-    $pathPos = $run.IndexOf('$GITHUB_PATH')
-    if (-not ($curlPos -ge 0 -and $curlPos -lt $shaPos -and $shaPos -lt $tarPos -and $tarPos -lt $chmodPos -and $chmodPos -lt $verPos -and $verPos -lt $pathPos)) {
-        throw 'Install step ordering violation: must download -> sha256sum --check --strict -> tar -xOzf -> chmod 700 -> --version -> GITHUB_PATH'
+    $exportPos = $run.IndexOf($export)
+    if (-not ($curlPos -ge 0 -and $curlPos -lt $shaPos -and $shaPos -lt $tarPos -and $tarPos -lt $chmodPos -and $chmodPos -lt $verPos -and $verPos -lt $exportPos)) {
+        throw 'Install step must verify and check the version before exporting the executable'
     }
 
     $auditStep = $job.steps[$auditIndex]
-    $contractCallPos = $auditStep.run.IndexOf('./scripts/test-prebuilt-cargo-audit.ps1')
+    $contractCallPos = $auditStep.run.IndexOf('./scripts/test-prebuilt-cargo-audit.ps1 -TestRuntime')
     $selfTestCallPos = $auditStep.run.IndexOf('./scripts/check-security-audit.ps1 -SelfTest')
-    if ($contractCallPos -lt 0 -or $selfTestCallPos -lt 0 -or $contractCallPos -ge $selfTestCallPos) {
-        throw 'Cargo Audit step must run ./scripts/test-prebuilt-cargo-audit.ps1 before ./scripts/check-security-audit.ps1 -SelfTest'
+    $auditCall = '& ./scripts/check-security-audit.ps1 -CargoAuditExecutable $env:CARGO_AUDIT_EXECUTABLE'
+    $auditCallPos = $auditStep.run.IndexOf($auditCall)
+    if ($contractCallPos -lt 0 -or $contractCallPos -ge $selfTestCallPos -or $selfTestCallPos -ge $auditCallPos) {
+        throw 'Cargo Audit step must run runtime controls and the audit self-test before calling the selected executable'
     }
 
     $cleanup = $job.steps[$cleanupIndex]
@@ -332,17 +405,16 @@ jobs:
           tar -xOzf "$archive" "cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit" > "$executable"
           chmod 700 "$executable"
           test "$("$executable" --version)" = "cargo-audit 0.23.0"
-          printf 'CARGO_AUDIT_BIN_DIR=%s\n' "$bin_dir" >> "$GITHUB_ENV"
-          printf '%s\n' "$bin_dir" >> "$GITHUB_PATH"
+          printf 'CARGO_AUDIT_BIN_DIR=%s\nCARGO_AUDIT_EXECUTABLE=%s\n' "$bin_dir" "$executable" >> "$GITHUB_ENV"
 
       - name: Cargo Audit (CVE check)
         shell: pwsh
         run: |
-          & ./scripts/test-prebuilt-cargo-audit.ps1
+          & ./scripts/test-prebuilt-cargo-audit.ps1 -TestRuntime
           if ($LASTEXITCODE -ne 0) { throw 'Prebuilt cargo-audit CI contract failed' }
           & ./scripts/check-security-audit.ps1 -SelfTest
           if ($LASTEXITCODE -ne 0) { throw 'Dependency audit gate controls failed' }
-          & ./scripts/check-security-audit.ps1
+          & ./scripts/check-security-audit.ps1 -CargoAuditExecutable $env:CARGO_AUDIT_EXECUTABLE
           if ($LASTEXITCODE -ne 0) { throw 'Dependency vulnerabilities or invalid audit proof' }
 
       - name: Cleanup cargo-audit binary directory
@@ -419,6 +491,20 @@ $controls = @(
         mutate = { param($y) $y.Replace('          test "$("$executable" --version)" = "cargo-audit 0.23.0"' + "`n", '') }
     },
     @{
+        name = 'negative-path-only-export'
+        expectPass = $false
+        mutate = {
+            param($y)
+            $y.Replace('CARGO_AUDIT_BIN_DIR=%s\nCARGO_AUDIT_EXECUTABLE=%s\n'' "$bin_dir" "$executable" >> "$GITHUB_ENV"',
+                '%s\n'' "$bin_dir" >> "$GITHUB_PATH"')
+        }
+    },
+    @{
+        name = 'negative-implicit-audit-dispatch'
+        expectPass = $false
+        mutate = { param($y) $y.Replace(' -CargoAuditExecutable $env:CARGO_AUDIT_EXECUTABLE', '') }
+    },
+    @{
         name = 'negative-missing-runner-temp-scope'
         expectPass = $false
         mutate = { param($y) $y.Replace('bin_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cargo-audit-bin.XXXXXX")"', 'bin_dir="$HOME/.cargo/bin"') }
@@ -469,4 +555,5 @@ if ([string]::IsNullOrWhiteSpace($WorkflowPath)) {
 $realWorkflow = [IO.File]::ReadAllText($WorkflowPath, [Text.UTF8Encoding]::new($false))
 $result = Assert-PrebuiltCargoAuditContract -WorkflowText $realWorkflow
 Write-Host "[ok] real workflow: $WorkflowPath ($($result.version), sha256=$($result.sha256))"
+if ($TestRuntime) { Test-SelectedAuditExecutable }
 exit 0

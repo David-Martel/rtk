@@ -176,17 +176,16 @@ jobs:
           tar -xOzf "$archive" "cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit" > "$executable"
           chmod 700 "$executable"
           test "$("$executable" --version)" = "cargo-audit 0.23.0"
-          printf 'CARGO_AUDIT_BIN_DIR=%s\n' "$bin_dir" >> "$GITHUB_ENV"
-          printf '%s\n' "$bin_dir" >> "$GITHUB_PATH"
+          printf 'CARGO_AUDIT_BIN_DIR=%s\nCARGO_AUDIT_EXECUTABLE=%s\n' "$bin_dir" "$executable" >> "$GITHUB_ENV"
 
       - name: Cargo Audit (CVE check)
         shell: pwsh
         run: |
-          & ./scripts/test-prebuilt-cargo-audit.ps1
+          & ./scripts/test-prebuilt-cargo-audit.ps1 -TestRuntime
           if ($LASTEXITCODE -ne 0) { throw 'Prebuilt cargo-audit CI contract failed' }
           & ./scripts/check-security-audit.ps1 -SelfTest
           if ($LASTEXITCODE -ne 0) { throw 'Dependency audit gate controls failed' }
-          & ./scripts/check-security-audit.ps1
+          & ./scripts/check-security-audit.ps1 -CargoAuditExecutable $env:CARGO_AUDIT_EXECUTABLE
           if ($LASTEXITCODE -ne 0) { throw 'Dependency vulnerabilities or invalid audit proof' }
 
       - name: Critical files check
