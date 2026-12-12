@@ -1,7 +1,7 @@
 # Its own workspace root, on purpose. `proxy/` is deliberately NOT a member of
 # the root workspace: two binary-bearing packages break `cargo install --git`,
-# the command every README prints. The cost is a second lockfile, which means
-# the rusqlite pin below is held by hand in both -- see the note there.
+# the command every README prints. The cost is a second lockfile with its own
+# rusqlite version -- see the note there.
 [workspace]
 
 [package]
@@ -63,7 +63,10 @@ async-trait = "0.1"
 regex = "1"
 # The usage store. Pinned to what icm-store links (both bundle libsqlite3-sys,
 # and two versions of a `links = "sqlite3"` crate cannot coexist in one
-# dependency graph) -- which is also why the root `rtk` crate tracks this pin.
+# dependency graph). icm-store at rev 831e915b requires rusqlite 0.34, so this
+# lockfile keeps libsqlite3-sys 0.32.0 (RUSTSEC-2026-0459) until icm moves to
+# rusqlite 0.41 or later; icm main is on 0.40 (libsqlite3-sys 0.38), which is
+# still affected. The root `rtk` crate resolves separately and is past the fix.
 rusqlite = { version = "0.34", features = ["bundled"] }
 # User-level config/log dir resolution for `rtk-proxy service` (launchd /
 # systemd --user / Task Scheduler). Same version pin as the root rtk crate.
