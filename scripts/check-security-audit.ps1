@@ -193,7 +193,12 @@ if ($PSBoundParameters.ContainsKey('CargoAuditExecutable')) {
     if ([string]::IsNullOrWhiteSpace($CargoAuditExecutable) -or -not [IO.Path]::IsPathFullyQualified($CargoAuditExecutable)) {
         throw 'The selected cargo-audit executable must have an absolute path'
     }
-    $binary = Get-Item -LiteralPath $CargoAuditExecutable -Force
+    # A '.' or '..' segment can name a different file than the one the workflow verified.
+    $separator = [IO.Path]::DirectorySeparatorChar
+    if ([IO.Path]::GetFullPath($CargoAuditExecutable) -cne $CargoAuditExecutable.Replace([IO.Path]::AltDirectorySeparatorChar, $separator)) {
+        throw 'The selected cargo-audit executable path must be canonical (no . or .. segments)'
+    }
+    $binary = Get-Item -LiteralPath $CargoAuditExecutable -Force -ErrorAction Stop
     if ($binary.PSIsContainer -or ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'The selected cargo-audit executable must be a regular file'
     }

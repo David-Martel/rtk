@@ -1,4 +1,5 @@
-#requires -Version 7.0
+# 7.3 (.NET 7): -TestRuntime uses Directory.CreateTempSubdirectory and File.SetUnixFileMode.
+#requires -Version 7.3
 param(
     [string] $WorkflowPath = '',
     [switch] $TestRuntime
@@ -83,6 +84,30 @@ printf '%s\n' '{"vulnerabilities":{"found":false,"count":0,"list":[]}}'
         if ($auditExit -ne 0 -or ($report | ConvertFrom-Json).status -cne 'PASS' -or $called -cne 'approved') {
             throw "The audit gate did not run only the selected executable (recorded '$called', exit $auditExit)"
         }
+
+        # Negative controls: every invalid -CargoAuditExecutable selection must be
+        # refused before any auditor runs, with the reason in the error.
+        $fileLink = Join-Path $root 'linked-cargo-audit'
+        [void] [IO.File]::CreateSymbolicLink($fileLink, $approved)
+        $rejected = [ordered]@{
+            'empty'          = @{ path = ''; reason = 'must have an absolute path' }
+            'whitespace'     = @{ path = '   '; reason = 'must have an absolute path' }
+            'relative'       = @{ path = 'approved/cargo-audit'; reason = 'must have an absolute path' }
+            'dot-dot'        = @{ path = "$approvedDir/../approved/cargo-audit"; reason = 'must be canonical' }
+            'missing'        = @{ path = (Join-Path $approvedDir 'missing-cargo-audit'); reason = 'does not exist' }
+            'directory'      = @{ path = $approvedDir; reason = 'must be a regular file' }
+            'symbolic link'  = @{ path = $fileLink; reason = 'must be a regular file' }
+        }
+        foreach ($case in $rejected.GetEnumerator()) {
+            [IO.File]::WriteAllText($env:RTK_AUDIT_FIXTURE_LOG, '')
+            $output = & $pwsh -NoProfile -File $checker -CargoAuditExecutable $case.Value.path 2>&1 | Out-String
+            $rejectExit = $LASTEXITCODE
+            $called = [IO.File]::ReadAllText($env:RTK_AUDIT_FIXTURE_LOG).Trim()
+            if ($rejectExit -eq 0 -or $called -or -not $output.Contains($case.Value.reason)) {
+                throw "Invalid selection '$($case.Key)' was not refused before any auditor ran (exit $rejectExit, recorded '$called'): $output"
+            }
+        }
+        Write-Output "[ok] runtime: $($rejected.Count) invalid -CargoAuditExecutable selections were refused before any auditor ran"
     } finally {
         foreach ($name in $settings) {
             if ($null -eq $previous[$name]) {
