@@ -13,10 +13,11 @@
 # explicitly from its own directory:
 #   cargo build --release --manifest-path proxy/Cargo.toml
 #
-# The cost of the split is that `libsqlite3-sys` (which declares
-# `links = "sqlite3"`) is pinned by hand in both lockfiles: rusqlite 0.34 here
-# and in proxy/Cargo.toml, matching what icm-store links. Do not bump one
-# alone. CI lints and tests the daemon in its own job.
+# The split also means each workspace resolves `libsqlite3-sys` (which declares
+# `links = "sqlite3"`) on its own. The root CLI uses rusqlite 0.44
+# (libsqlite3-sys 0.41, past RUSTSEC-2026-0459). proxy/ stays on rusqlite 0.34
+# because icm-store at its pinned rev links it; see proxy/Cargo.toml. CI lints
+# and tests the daemon in its own job.
 [workspace]
 members = [".", "text", "engine", "plugin"]
 
@@ -69,10 +70,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 colored = "3"
 dirs = "7"
-# Pinned to what the proxy crate's icm-store links: libsqlite3-sys declares
-# `links = "sqlite3"`, and two versions of it cannot coexist in one workspace
-# resolve. See proxy/Cargo.toml.
-rusqlite = { version = "0.34", features = ["bundled"] }
+# 0.44 bundles libsqlite3-sys 0.41, past RUSTSEC-2026-0459 (fixed in 0.39.0),
+# which the Security Scan gate audits in this lockfile. The proxy/ workspace
+# resolves separately and stays on 0.34 for icm-store; see proxy/Cargo.toml.
+rusqlite = { version = "0.44", features = ["bundled"] }
 toml = "0.8"
 toml_edit = "0.22"
 chrono = "0.4"
