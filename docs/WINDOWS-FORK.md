@@ -95,6 +95,12 @@ advisory fails. Cargo.lock must retain the same hash through audit and metadata.
 This is a conditional source proof, with no global advisory ignore. See the
 [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0381.html).
 
+The security job passes the verified prebuilt executable's absolute path to the
+audit script. Cargo can prefer a tool under its own home even when the runner's
+`PATH` starts with a different executable. The Linux workflow contract tests
+that duplicate-tool case with inert auditors. Local calls without a path
+continue to use `cargo audit`, and locked metadata still comes from Cargo.
+
 Recorded source review (2026-10-20): the independent shared-hooks Codex lane
 reviewed the XML event migration and isolated reminder-fixture changes; root
 reviewed the new audit gate and replayed all 15 controls and actual audit/metadata.
@@ -112,6 +118,18 @@ Deployment still requires current-head CI and independent review.
 | `diff_byte_accuracy_test`: exact payload/error assertions retained; private reminder suppression | `021E41484241AA3704485D98FEC83A0439C715DA99837A3B797D3537207DDB2F` |
 | `guard_integration_test`: guard/exit assertions retained; private reminder suppression | `97FD66FC02F9E2D496DB9CF6D7E83FD727D6DE86064E8534ACE9BF0D0A76E73E` |
 | Audit `-SelfTest` 15 selectors and actual fail-closed gate, independently replayed | `8DD49FE76F32AE1EDC4E4D9A4B6F4E5B085BE5C3BBE37C99D864FFB818C3E49D` |
+
+The audit-gate row above binds the script as it was replayed on 2026-10-20. The
+prebuilt-auditor change added `-CargoAuditExecutable`, which must name an
+absolute, canonical path to a regular file that the gate then runs directly. The
+script now hashes to
+`A23D85845551F211034D7CB1D027AF7BD7D5B61E734EA3EBC229B7391CAE1D3F`. At that
+digest the 15 `-SelfTest` selectors pass, and on Linux
+[test-prebuilt-cargo-audit.ps1](../scripts/test-prebuilt-cargo-audit.ps1)
+`-TestRuntime` passes the duplicate-tool control and refuses all 7 invalid
+selections before any auditor runs. No one has independently replayed this
+version yet. Record that replay here when it happens, and update the digest
+whenever the script changes.
 
 The fork's repository Actions setting was disabled, so an open PR had no CI.
 CI and PR Target Branch Check are now enabled. Unrelated release, CD, stale and
