@@ -236,6 +236,11 @@ Once your work is ready, open a Pull Request targeting the **`develop`** branch.
 2. **CI/CD checks** -- Automated tests and linting must pass
 3. **Resolution** -- Address any feedback from review or CI failures
 
+On the David-Martel fork, [PR tests](.github/workflows/ci.yml) run the workspace
+on Linux, Windows and Intel macOS. Apple Silicon testing is optional. Run
+`cargo test --all` on an Apple Silicon Mac when needed. Before changing runner
+labels, check the [matrix contract](.github/ci-matrix-review.md).
+
 ### 7. Integration & Release
 
 Once merged, your changes are tested on the `develop` branch alongside other features. When the maintainer is satisfied with the state of `develop`, they release to `master` under a specific version.
